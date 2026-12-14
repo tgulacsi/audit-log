@@ -18,7 +18,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,7 +35,6 @@ import (
 
 	"github.com/google/renameio/v2"
 	"github.com/tgulacsi/audit-log/auditlog"
-	"golang.org/x/crypto/ed25519"
 )
 
 func main() {
@@ -47,6 +46,7 @@ func main() {
 func Main() error {
 	flagAddr := flag.String("addr", "127.0.0.1:8901", "address to listen on")
 	flagPrivKey := flag.String("key", "audit.key", "private key to use for signing")
+	flagSig := flag.String("sig", auditlog.AlgorithmEd25519, "signing algorithm: ed25519, mldsa44, mldsa65 or mldsa87")
 	flagLog := flag.String("log", fmt.Sprintf("audit-%s.log.gz", time.Now().Format("20060102_150405")), "log file")
 	flagStampingPeriod := flag.Duration("stamping-period", 60*time.Second, "stamping (and flushing) period")
 	flagVerbose := flag.Bool("v", false, "verbose logging")
@@ -54,18 +54,9 @@ func Main() error {
 	flagSyslogTag := flag.String("syslog-tag", "audit-log", "syslog tag to use")
 	flag.Parse()
 
-	var privateKey ed25519.PrivateKey
-	b, err := os.ReadFile(*flagPrivKey)
-	if err == nil && len(b) == ed25519.PrivateKeySize {
-		privateKey = b
-	} else {
-		log.Printf("privKey=%v size=%d: %+v", *flagPrivKey, len(b), err)
-		if _, privateKey, err = ed25519.GenerateKey(rand.Reader); err != nil {
-			return err
-		}
-		if err := renameio.WriteFile(*flagPrivKey, privateKey, 0400); err != nil {
-			return err
-		}
+	signKey, err := loadSigningKey(*flagSig, *flagPrivKey)
+	if err != nil {
+		return err
 	}
 
 	logger := slog.Default()
@@ -81,7 +72,11 @@ func Main() error {
 			return fmt.Errorf("%q: %w", flag.Arg(1), err)
 		}
 		defer fh.Close()
-		return auditlog.Dump(os.Stdout, fh, privateKey.Public().(ed25519.PublicKey), logger)
+		verifyKey, err := auditlog.NewVerifyingKey(signKey.Algorithm(), signKey.PublicKey())
+		if err != nil {
+			return err
+		}
+		return auditlog.DumpWithKey(os.Stdout, fh, verifyKey, logger)
 	}
 
 	ln, err := net.Listen("tcp", *flagAddr)
@@ -90,7 +85,7 @@ func Main() error {
 		return fmt.Errorf("%q: %w", *flagAddr, err)
 	}
 
-	aw, err := auditlog.NewAuthenticatingFileWriter(*flagLog, privateKey, *flagStampingPeriod, logger)
+	aw, err := auditlog.NewAuthenticatingFileWriterWithKey(*flagLog, signKey, *flagStampingPeriod, logger)
 	if err != nil {
 		return err
 	}
@@ -112,7 +107,6 @@ func Main() error {
 	}()
 
 	h := handler{
-		PrivateKey:    privateKey,
 		messageWriter: aw,
 		Forward:       func([]byte) error { return nil },
 	}
@@ -160,13 +154,42 @@ func Main() error {
 	}
 }
 
+func loadSigningKey(algorithm, path string) (auditlog.SigningKey, error) {
+	keySize, err := auditlog.PrivateKeySize(algorithm)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read %q: %w", path, err)
+		}
+		key, err := auditlog.GenerateSigningKey(algorithm)
+		if err != nil {
+			return nil, err
+		}
+		if err := renameio.WriteFile(path, key.PrivateKey(), 0400); err != nil {
+			return nil, fmt.Errorf("write %q: %w", path, err)
+		}
+		return key, nil
+	}
+	if len(b) != keySize {
+		return nil, fmt.Errorf("%q: %d bytes, %s key needs %d (remove it or choose the matching -sig)",
+			path, len(b), algorithm, keySize)
+	}
+	key, err := auditlog.NewSigningKey(algorithm, b)
+	if err != nil {
+		return nil, fmt.Errorf("%q: %w", path, err)
+	}
+	return key, nil
+}
+
 type messageWriter interface {
 	WriteMessage(auditlog.Message) error
 	io.Closer
 }
 
 type handler struct {
-	ed25519.PrivateKey
 	messageWriter
 	Forward func([]byte) error
 }

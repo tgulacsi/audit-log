@@ -19,20 +19,29 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
-	"log"
 	"log/slog"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ed25519"
 )
 
-const DefaultStampingPeriod = 10 * time.Second
+const (
+	DefaultStampingPeriod = 10 * time.Second
+	closeTimeout          = 6 * time.Second
+)
+
+var (
+	ErrClosed       = errors.New("writer closed")
+	ErrCloseTimeout = errors.New("close timeout")
+)
 
 type writeSyncer interface {
 	io.Writer
@@ -62,20 +71,33 @@ type authenticatingWriter struct {
 	buf *bytes.Buffer
 	err error
 
-	done chan struct{}
+	done      chan struct{}
+	stopped   chan struct{}
+	closeOnce sync.Once
+	closed    atomic.Bool
 	sync.Mutex
 
-	Sign func([]byte) []byte
+	Sign func([]byte) ([]byte, error)
 	*slog.Logger
 }
 
-func (aw *authenticatingWriter) Err() error { return aw.err }
+func (aw *authenticatingWriter) Err() error {
+	aw.Lock()
+	defer aw.Unlock()
+	return aw.err
+}
 
 func (aw *authenticatingWriter) WriteMessage(msg Message) error {
+	if aw.closed.Load() {
+		return ErrClosed
+	}
 	aw.Lock()
 	defer aw.Unlock()
 	if aw.err != nil {
 		return aw.err
+	}
+	if aw.closed.Load() {
+		return ErrClosed
 	}
 	aw.buf.Reset()
 	if err := json.NewEncoder(aw.buf).Encode(WrappedMessage{Message: msg}); err != nil {
@@ -89,24 +111,27 @@ func (aw *authenticatingWriter) WriteMessage(msg Message) error {
 }
 
 func (aw *authenticatingWriter) Close() error {
-	aw.Lock()
-	done := aw.done
-	aw.Unlock()
-	if done == nil {
-		return nil
-	}
+	aw.closeOnce.Do(func() {
+		aw.closed.Store(true)
+		close(aw.done)
+	})
 	select {
-	case done <- struct{}{}:
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-	case <-time.After(1 * time.Second):
+	case <-aw.stopped:
+		return aw.Err()
+	case <-time.After(closeTimeout):
+		return fmt.Errorf("%w after %s", ErrCloseTimeout, closeTimeout)
 	}
-	return nil
 }
 
 func NewAuthenticatingFileWriter(fn string, privateKey ed25519.PrivateKey, stampingPeriod time.Duration, logger *slog.Logger) (*authenticatingWriter, error) {
+	key, err := NewSigningKey(AlgorithmEd25519, privateKey)
+	if err != nil {
+		return nil, err
+	}
+	return NewAuthenticatingFileWriterWithKey(fn, key, stampingPeriod, logger)
+}
+
+func NewAuthenticatingFileWriterWithKey(fn string, key SigningKey, stampingPeriod time.Duration, logger *slog.Logger) (*authenticatingWriter, error) {
 	fh, err := os.OpenFile(fn, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("%q: %w", fn, err)
@@ -116,10 +141,30 @@ func NewAuthenticatingFileWriter(fn string, privateKey ed25519.PrivateKey, stamp
 		w = gzipWriteSyncer{fh: fh, gw: gzip.NewWriter(fh)}
 	}
 
-	return NewAuthenticatingWriter(w, privateKey, stampingPeriod, logger)
+	aw, err := NewAuthenticatingWriterWithKey(w, key, stampingPeriod, logger)
+	if err != nil {
+		if closer, ok := w.(io.Closer); ok {
+			_ = closer.Close()
+		} else {
+			_ = fh.Close()
+		}
+		return nil, err
+	}
+	return aw, nil
 }
 
 func NewAuthenticatingWriter(w writeSyncer, privateKey ed25519.PrivateKey, stampingPeriod time.Duration, logger *slog.Logger) (*authenticatingWriter, error) {
+	key, err := NewSigningKey(AlgorithmEd25519, privateKey)
+	if err != nil {
+		return nil, err
+	}
+	return NewAuthenticatingWriterWithKey(w, key, stampingPeriod, logger)
+}
+
+func NewAuthenticatingWriterWithKey(w writeSyncer, key SigningKey, stampingPeriod time.Duration, logger *slog.Logger) (*authenticatingWriter, error) {
+	if key == nil {
+		return nil, errors.New("nil signing key")
+	}
 	if stampingPeriod == 0 {
 		stampingPeriod = DefaultStampingPeriod
 	}
@@ -128,20 +173,23 @@ func NewAuthenticatingWriter(w writeSyncer, privateKey ed25519.PrivateKey, stamp
 		framedWriter: &framedWriter{w: w, Hash: newHash(), Logger: logger},
 		buf:          bytes.NewBuffer(make([]byte, 0, 1024)),
 		done:         make(chan struct{}),
+		stopped:      make(chan struct{}),
 
-		Sign: func(message []byte) []byte {
-			return ed25519.Sign(privateKey, message)
-		},
+		Sign:   key.Sign,
 		Logger: logger,
 	}
 	if _, err := aw.framedWriter.Write([]byte(Preamble)); err != nil {
 		return nil, fmt.Errorf("write preamble: %w", err)
 	}
-	aw.buf.Reset()
-	if err := json.NewEncoder(aw.buf).Encode(PubKey{
-		PublicKey:      privateKey.Public().(ed25519.PublicKey),
+	pubKey := PubKey{
+		PublicKey:      key.PublicKey(),
 		StampingPeriod: stampingPeriod,
-	}); err != nil {
+	}
+	if alg := key.Algorithm(); alg != AlgorithmEd25519 {
+		pubKey.Algorithm = alg
+	}
+	aw.buf.Reset()
+	if err := json.NewEncoder(aw.buf).Encode(pubKey); err != nil {
 		return nil, fmt.Errorf("marshal public key: %w", err)
 	}
 	_, err := aw.framedWriter.Write(aw.buf.Bytes())
@@ -149,52 +197,44 @@ func NewAuthenticatingWriter(w writeSyncer, privateKey ed25519.PrivateKey, stamp
 		return nil, err
 	}
 
+	var stamp Stamp
+	if err := aw.stamp(&stamp, time.Now()); err != nil {
+		return nil, fmt.Errorf("initial stamp: %w", err)
+	}
 	go aw.periodicStamper(stampingPeriod)
 
 	return aw, nil
 }
 func (aw *authenticatingWriter) periodicStamper(period time.Duration) {
+	defer close(aw.stopped)
 	var stamp Stamp
-	if aw.err = aw.stamp(&stamp, time.Now()); aw.err != nil {
-		return
-	}
 	ticks := time.NewTicker(period)
 	defer ticks.Stop()
-	for aw.err == nil {
+	for {
 		select {
 		case <-aw.done:
-			if err := aw.stamp(&stamp, time.Time{}); err != nil && aw.err == nil {
-				aw.err = err
-			}
-			aw.Lock()
-			done := aw.done
-			aw.done = nil
-			aw.Unlock()
-			if done != nil {
-				close(done)
-			}
+			_ = aw.stamp(&stamp, time.Time{})
 			return
 
 		case t := <-ticks.C:
 			if err := aw.stamp(&stamp, t); err != nil {
-				if aw.err == nil {
-					aw.err = err
-				}
 				return
 			}
 		}
 	}
-	if aw.err != nil {
-		log.Fatal(aw.err)
-	}
 }
 
-func (aw *authenticatingWriter) stamp(s *Stamp, t time.Time) error {
+func (aw *authenticatingWriter) stamp(s *Stamp, t time.Time) (retErr error) {
 	if s == nil {
 		s = new(Stamp)
 	}
 	aw.Lock()
-	defer aw.Unlock()
+	defer func() {
+		if retErr != nil && aw.err == nil {
+			aw.err = retErr
+		}
+		aw.Unlock()
+	}()
 
 	// timestamp
 	if !t.IsZero() {
@@ -210,7 +250,11 @@ func (aw *authenticatingWriter) stamp(s *Stamp, t time.Time) error {
 	// signature
 	s.Hash = aw.framedWriter.Hash.Sum(s.Hash[:0])
 	aw.framedWriter.Hash.Reset()
-	s.Signature = aw.Sign(s.Hash)
+	signature, err := aw.Sign(s.Hash)
+	if err != nil {
+		return fmt.Errorf("sign %#v: %w", s.Hash, err)
+	}
+	s.Signature = signature
 	aw.buf.Reset()
 	if err := json.NewEncoder(aw.buf).Encode(WrappedStamp{Stamp: *s}); err != nil {
 		return fmt.Errorf("encode %#v: %w", *s, err)
@@ -227,6 +271,9 @@ func (aw *authenticatingWriter) stamp(s *Stamp, t time.Time) error {
 type PubKey struct {
 	PublicKey      ed25519.PublicKey `json:"publicKey"`
 	StampingPeriod time.Duration     `json:"stampingPeriod"`
+	// Algorithm is empty for ed25519 (the default, matching logs written
+	// before algorithm metadata existed).
+	Algorithm string `json:"algorithm,omitempty"`
 }
 
 type WrappedMessage struct {

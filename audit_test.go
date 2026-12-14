@@ -16,45 +16,58 @@
 package main_test
 
 import (
-	"crypto/rand"
+	"io"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/UNO-SOFT/zlog/v2"
 	"github.com/tgulacsi/audit-log/auditlog"
-	"golang.org/x/crypto/ed25519"
 )
 
 func TestAudit(t *testing.T) {
-	fh, err := os.CreateTemp("", "audit-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(fh.Name())
-	defer fh.Close()
+	for _, alg := range []string{
+		auditlog.AlgorithmEd25519,
+		auditlog.AlgorithmMLDSA44,
+		auditlog.AlgorithmMLDSA65,
+		auditlog.AlgorithmMLDSA87,
+	} {
+		t.Run(alg, func(t *testing.T) {
+			key, err := auditlog.GenerateSigningKey(alg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifyingKey, err := auditlog.NewVerifyingKey(key.Algorithm(), key.PublicKey())
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+			fh, err := os.CreateTemp("", "audit-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(fh.Name())
 
-	logger := zlog.NewT(t).SLog()
-	aw, err := auditlog.NewAuthenticatingWriter(fh, privateKey, 100*time.Millisecond, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(500 * time.Millisecond)
-	if err := aw.Close(); err != nil {
-		t.Fatal(err)
-	}
+			logger := zlog.NewT(t).SLog()
+			aw, err := auditlog.NewAuthenticatingWriterWithKey(fh, key, time.Hour, logger)
+			if err != nil {
+				fh.Close()
+				t.Fatal(err)
+			}
+			if err := aw.Close(); err != nil {
+				t.Fatal(err)
+			}
 
-	fh.Close()
-	if fh, err = os.Open(fh.Name()); err != nil {
-		t.Fatal(err)
-	}
-	defer fh.Close()
-	if err := auditlog.Dump(os.Stdout, fh, publicKey, logger); err != nil {
-		t.Fatal(err)
+			if err := fh.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if fh, err = os.Open(fh.Name()); err != nil {
+				t.Fatal(err)
+			}
+			defer fh.Close()
+			if err := auditlog.DumpWithKey(io.Discard, fh, verifyingKey, logger); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

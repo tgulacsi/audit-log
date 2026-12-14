@@ -1,0 +1,10 @@
+00225:All data is framed by prefixing with the length in ASCII decimal, 5 digits (prefixed with zeros), then ':'.
+
+Data is hashed with SHA-512, and these hashes are signed with Ed25519.
+
+Real data starts right after this preamble.
+00092:{"publicKey":"A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=","stampingPeriod":3600000000000}
+00090:{"message":{"time":"2020-01-02T03:04:05Z","source":"legacy","values":{"legacy":["yes"]}}}
+00047:{"time":"2026-12-14T09:00:36.934074955+01:00"}
+00213:{"stamp":{"hash":"wXOIlE4H9X+mqqfLk117oaL6/jZ1Za+I8BpZy9VU2C6iqhuwBNXv6uobSdM3ULAl+3XYfgmTXuFNs5JgCD3oFg==","signature":"ASfWFA8wMWknrbJr8V3mrQAUJhWVbJbFgxwT69TGaMgOyIZe0HX/xp9YmwoDA5gA3DqcEt+H06d+mLsvtgCJCQ=="}}
+00213:{"stamp":{"hash":"bwpx+LFJfQoB4Nw4Uwv+ky33X7eRO1nrrpJwMBPHC7wRzmKKdiYwnRT+u5O4mCq/X08LbTm2mj59rtypy6TvBQ==","signature":"318VxRhfuyTTlmANYtVUsSacxXdZDz7eFWUydbBKYPlM70eMy0eMxp3AvdBTcQ1qpPwROQlhEq4tQusKdgYoDQ=="}}

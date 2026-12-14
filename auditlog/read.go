@@ -42,9 +42,20 @@ var (
 	ErrPubKeyMissing  = errors.New("public key missing")
 	ErrPubKeyMismatch = errors.New("public key mismatch")
 	ErrMissingTime    = errors.New("missing time")
+	// ErrAlgorithmMismatch means the log's signing algorithm differs from
+	// the supplied key's algorithm.
+	ErrAlgorithmMismatch = errors.New("signing algorithm mismatch")
 )
 
 func Dump(w io.Writer, r io.Reader, publicKey ed25519.PublicKey, logger *slog.Logger) error {
+	key, err := NewVerifyingKey(AlgorithmEd25519, publicKey)
+	if err != nil {
+		return err
+	}
+	return DumpWithKey(w, r, key, logger)
+}
+
+func DumpWithKey(w io.Writer, r io.Reader, key VerifyingKey, logger *slog.Logger) error {
 	// try to decompress
 	var buf bytes.Buffer
 	gr, err := gzip.NewReader(io.TeeReader(r, &buf))
@@ -69,19 +80,25 @@ func Dump(w io.Writer, r io.Reader, publicKey ed25519.PublicKey, logger *slog.Lo
 	if err := json.Unmarshal(fr.Bytes(), &pub); err != nil {
 		return fmt.Errorf("%q: %w", string(fr.Bytes()), err)
 	}
-	if !bytes.Equal(publicKey, pub.PublicKey) {
+	// Logs written before ML-DSA support have no algorithm field.
+	logKey, err := NewVerifyingKey(pub.Algorithm, pub.PublicKey)
+	if err != nil {
+		return fmt.Errorf("public key record: %w", err)
+	}
+	if key == nil {
+		return fmt.Errorf("log algorithm %q: %w", logKey.Algorithm(), ErrAlgorithmMismatch)
+	}
+	if logKey.Algorithm() != key.Algorithm() {
+		return fmt.Errorf("log algorithm %q, key algorithm %q: %w", logKey.Algorithm(), key.Algorithm(), ErrAlgorithmMismatch)
+	}
+	if !bytes.Equal(logKey.PublicKey(), key.PublicKey()) {
 		return ErrPubKeyMismatch
 	}
 	ar := &authenticatedReader{
 		framedReader:   fr,
 		StampingPeriod: pub.StampingPeriod,
-		Verify: func(message, sig []byte) error {
-			if ed25519.Verify(pub.PublicKey, message, sig) {
-				return nil
-			}
-			return ErrSigMismatch
-		},
-		Logger: logger,
+		Verify:         logKey.Verify,
+		Logger:         logger,
 	}
 	for fr.Next() {
 		var msg Message
