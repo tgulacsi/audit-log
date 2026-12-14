@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,6 +266,52 @@ func TestWriteAfterClose(t *testing.T) {
 	}
 	if err := aw.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
+	}
+}
+
+func TestFileWriterCloseFinishesGzip(t *testing.T) {
+	for _, name := range []string{"audit.log", "audit.log.gz"} {
+		t.Run(name, func(t *testing.T) {
+			key, err := auditlog.GenerateSigningKey(auditlog.AlgorithmEd25519)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), name)
+			logger := zlog.NewT(t).SLog()
+			aw, err := auditlog.NewAuthenticatingFileWriterWithKey(path, key, time.Hour, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := aw.WriteMessage(auditlog.Message{
+				Time:   time.Now(),
+				Source: "test",
+				Values: map[string][]string{"foo": {"bar"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Close is all the server does before exiting (it calls log.Fatalf
+			// right after), so the file must be complete without any further
+			// close of the underlying file.
+			if err := aw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			verifyingKey, err := auditlog.NewVerifyingKey(key.Algorithm(), key.PublicKey())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fh, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fh.Close()
+			var out bytes.Buffer
+			if err := auditlog.DumpWithKey(&out, fh, verifyingKey, logger); err != nil {
+				t.Fatalf("dump after Close: %v", err)
+			}
+			if !bytes.Contains(out.Bytes(), []byte("map[foo:[bar]]")) {
+				t.Errorf("missing message in %q", out.String())
+			}
+		})
 	}
 }
 

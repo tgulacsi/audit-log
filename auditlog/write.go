@@ -71,10 +71,13 @@ type authenticatingWriter struct {
 	buf *bytes.Buffer
 	err error
 
-	done      chan struct{}
-	stopped   chan struct{}
-	closeOnce sync.Once
-	closed    atomic.Bool
+	done       chan struct{}
+	stopped    chan struct{}
+	closeOnce  sync.Once
+	finishOnce sync.Once
+	closed     atomic.Bool
+	closer     io.Closer
+	closeErr   error
 	sync.Mutex
 
 	Sign func([]byte) ([]byte, error)
@@ -117,10 +120,21 @@ func (aw *authenticatingWriter) Close() error {
 	})
 	select {
 	case <-aw.stopped:
-		return aw.Err()
 	case <-time.After(closeTimeout):
 		return fmt.Errorf("%w after %s", ErrCloseTimeout, closeTimeout)
 	}
+	// The final stamp only flushes the writer (for a gzip file that means
+	// the deflate stream); the gzip trailer is written by Close, so an
+	// owned file must be closed here or readers end with unexpected EOF.
+	aw.finishOnce.Do(func() {
+		aw.closeErr = aw.Err()
+		if aw.closer != nil {
+			if err := aw.closer.Close(); err != nil && aw.closeErr == nil {
+				aw.closeErr = err
+			}
+		}
+	})
+	return aw.closeErr
 }
 
 func NewAuthenticatingFileWriter(fn string, privateKey ed25519.PrivateKey, stampingPeriod time.Duration, logger *slog.Logger) (*authenticatingWriter, error) {
@@ -150,6 +164,7 @@ func NewAuthenticatingFileWriterWithKey(fn string, key SigningKey, stampingPerio
 		}
 		return nil, err
 	}
+	aw.closer, _ = w.(io.Closer)
 	return aw, nil
 }
 

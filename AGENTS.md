@@ -100,7 +100,12 @@ ignored. `SIGHUP` triggers the same shutdown path as SIGINT/SIGTERM.
 - `authenticatingWriter.Close()` writes a final zero-time stamp (signature
   only, no `{"t` record) and returns the first stamping/signing error. It is
   idempotent, rejects later writes with `ErrClosed`, and returns
-  `ErrCloseTimeout` if finalization exceeds 6s.
+  `ErrCloseTimeout` if finalization exceeds 6s. Writers opened by
+  `NewAuthenticatingFileWriter*` also close their file here (a final stamp
+  only flushes gzip, so without the close the trailer is missing and `Dump`
+  ends with `unexpected EOF`); a writer passed to
+  `NewAuthenticatingWriterWithKey` stays owned by the caller and is not
+  closed.
 - The initial stamp is synchronous, so constructor errors are immediate.
   Later stamping errors are stored under the writer mutex and surfaced by
   `WriteMessage`, `Err`, and `Close`; the library does not call `log.Fatal`.
